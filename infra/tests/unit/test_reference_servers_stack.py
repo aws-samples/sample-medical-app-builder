@@ -71,8 +71,25 @@ def test_database_is_private_encrypted_and_disposable(synthesized):
         {"Engine": "postgres", "DBInstanceClass": "db.t4g.micro", "PubliclyAccessible": False, "StorageEncrypted": True, "MultiAZ": False, "DBName": "hapi", "DeletionProtection": False},
     )
     reference.has_resource("AWS::RDS::DBInstance", {"DeletionPolicy": "Delete"})
-    # Credentials are generated, never literal.
-    reference.has_resource_properties("AWS::SecretsManager::Secret", {"Name": "medapp/hsp-test/reference/hapi-db", "GenerateSecretString": Match.object_like({"SecretStringTemplate": '{"username":"hapi"}'})})
+    # The master password is RDS's own: generated, stored and rotated by RDS in Secrets Manager — no secret of the
+    # stack's, no literal, nothing persistent.
+    reference.has_resource_properties("AWS::RDS::DBInstance", {"ManageMasterUserPassword": True, "MasterUsername": "hapi"})
+    assert '"MasterUserPassword"' not in json.dumps(reference.find_resources("AWS::RDS::DBInstance")), "no password property at all, resolved or not"
+    assert reference.find_resources("AWS::SecretsManager::Secret") == {}
+    # HAPI reads the RDS-managed secret at task start …
+    task = next(iter(reference.find_resources("AWS::ECS::TaskDefinition", {"Properties": {"Family": Match.string_like_regexp(".*HapiTask.*")}}).values()))
+    secrets = {s["Name"]: json.dumps(s["ValueFrom"]) for s in task["Properties"]["ContainerDefinitions"][0]["Secrets"]}
+    assert "MasterUserSecret.SecretArn" in secrets["SPRING_DATASOURCE_PASSWORD"] and ":password::" in secrets["SPRING_DATASOURCE_PASSWORD"]
+    # … and is redeployed when the active password changes: Secrets Manager's native "Secret Label Updated" event for this
+    # secret's AWSCURRENT label invokes a function that may only update this service.
+    reference.has_resource_properties("AWS::Events::Rule", {"EventPattern": {"source": ["aws.secretsmanager"], "detail-type": ["Secret Label Updated"], "resources": [{"Fn::GetAtt": [Match.string_like_regexp("^HapiDb"), "MasterUserSecret.SecretArn"]}], "detail": {"labelUpdated": ["AWSCURRENT"]}}})
+    reference.has_resource_properties(
+        "AWS::Lambda::Function",
+        {"FunctionName": "medapp-hsp-test-reference-rotation", "Environment": {"Variables": {"CLUSTER": {"Ref": Match.string_like_regexp("^Cluster")}, "SERVICE": {"Fn::GetAtt": [Match.string_like_regexp("^HapiService"), "Name"]}, "SECRET_ARN": {"Fn::GetAtt": [Match.string_like_regexp("^HapiDb"), "MasterUserSecret.SecretArn"]}}}},
+    )
+    rotation_policy = [p for p in reference.find_resources("AWS::IAM::Policy").values() if "ecs:UpdateService" in json.dumps(p)]
+    assert len(rotation_policy) == 1 and json.dumps(rotation_policy[0]).count("ecs:UpdateService") == 1
+    assert reference.find_resources("AWS::Logs::LogGroup", {"Properties": {"LogGroupName": "/aws/lambda/medapp-hsp-test-reference-rotation"}})
 
 
 def test_hapi_runs_pinned_on_arm_with_the_settings_a_reference_server_needs(synthesized):

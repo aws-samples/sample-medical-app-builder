@@ -13,8 +13,9 @@ Shape — cost first (no NAT gateway, no interface endpoints, small tasks, one s
   VPC (2 AZs)   public subnets  → the Fargate tasks: pull their images through the internet gateway; their
                                   security groups admit only the load balancer
                 isolated subnets → RDS Postgres, the internal ALB, the API's VPC link
-  HAPI FHIR JPA (hapiproject/hapi, ARM64, 1 vCPU / 2 GB) → Postgres 16 on db.t4g.micro (credentials generated
-                                  in Secrets Manager, never in code or CloudFormation)
+  HAPI FHIR JPA (hapiproject/hapi, ARM64, 1 vCPU / 2 GB) → Postgres 16 on db.t4g.micro (the master password is
+                                  generated, kept and rotated by RDS itself in Secrets Manager — never in code,
+                                  CloudFormation or a long-lived secret; each rotation redeploys the HAPI task)
   Orthanc (orthancteam/orthanc, ARM64, ½ vCPU / 1 GB) with the DICOMweb and Indexer plugins. Its studies are
                                   generated at synth from the bundle's ImagingStudy resources (seeding/dicom_seed.py),
                                   deployed to an S3 bucket, and copied into the task by an init container at every
@@ -71,6 +72,7 @@ from .viewer_stack import ViewerRuntimeConfig, ViewerStack
 
 INFRA_ROOT = Path(__file__).resolve().parents[1]
 DISPATCHER_DIR = INFRA_ROOT / "lambdas" / "dispatcher"
+ROTATION_DIR = INFRA_ROOT / "lambdas" / "reference_rotation"
 SEED_BUNDLE = DISPATCHER_DIR / "data" / "synthetic-musterstadt.bundle.json"
 
 # Pinned release tags, all published for amd64 and arm64.
@@ -216,7 +218,11 @@ class ReferenceServersStack(Stack):
             vpc=self.vpc,
             vpc_subnets=isolated,
             security_groups=[db_sg],
-            credentials=rds.Credentials.from_generated_secret("hapi", secret_name=f"medapp/{hospital_id}/reference/hapi-db"),
+            # RDS owns the master password: generated and stored by RDS in Secrets Manager and rotated on its schedule
+            # (seven days), so there is no persistent database password anywhere. HAPI reads it at task start; the
+            # rotation rule below starts a fresh task after each rotation.
+            credentials=rds.Credentials.from_username("hapi"),
+            manage_master_user_password=True,
             database_name="hapi",
             allocated_storage=20,
             max_allocated_storage=50,
@@ -438,6 +444,31 @@ class ReferenceServersStack(Stack):
             # The reference record is the data source: the same door is also the `reference` source, so a preview's
             # `/viewer/reference?…` URL opens here exactly as a clinician's `/viewer?…` does.
             ViewerRuntimeConfig(self, "ViewerConfig", viewer=viewer, dicomweb_root=self.viewer_dicomweb_url, synthetic_root=self.viewer_dicomweb_url)
+
+        # ── Rotation: a new HAPI task after each rotation of the database password ──────────────
+        rotation_name = f"medapp-{hospital_id}-reference-rotation"
+        rotation_logs = logs.LogGroup(self, "RotationLogs", log_group_name=f"/aws/lambda/{rotation_name}", retention=logs.RetentionDays.ONE_WEEK, removal_policy=RemovalPolicy.DESTROY)
+        rotation_fn = lam.Function(
+            self, "RotationFn",
+            function_name=rotation_name,
+            runtime=lam.Runtime.PYTHON_3_14,
+            architecture=lam.Architecture.ARM_64,
+            handler="handler.lambda_handler",
+            code=lam.Code.from_asset(str(ROTATION_DIR), exclude=["__pycache__", "*.pyc"]),
+            timeout=Duration.seconds(30),
+            log_group=rotation_logs,
+            environment={"CLUSTER": self.cluster.cluster_name, "SERVICE": self.service.service_name, "SECRET_ARN": self.database.secret.secret_arn},  # type: ignore[union-attr]
+            description="Starts a fresh HAPI task after RDS rotates the reference database's master password",
+        )
+        rotation_fn.add_to_role_policy(iam.PolicyStatement(actions=["ecs:UpdateService"], resources=[self.service.service_arn]))
+        # Secrets Manager's native event (on by default, no CloudTrail needed): the AWSCURRENT label moved to a new
+        # version of this secret — i.e. the active password changed, by rotation or by hand.
+        events.Rule(
+            self, "PasswordRotated",
+            description=f"The reference database's master password changed ({hospital_id}): redeploy HAPI",
+            event_pattern=events.EventPattern(source=["aws.secretsmanager"], detail_type=["Secret Label Updated"], resources=[self.database.secret.secret_arn], detail={"labelUpdated": ["AWSCURRENT"]}),  # type: ignore[union-attr]
+            targets=[targets.LambdaFunction(rotation_fn)],
+        )
 
         # ── Seed: the synthetic record, once the server is up ────────────────────────────────────
         seed_fn = lam.Function(

@@ -133,7 +133,6 @@ def accept_known_findings(stack: cdk.Stack) -> None:
         accept(stack.database, "AwsSolutions-RDS3", f"single-AZ: {synthetic}; it is re-seeded from code")
         accept(stack.database, "AwsSolutions-RDS10", f"no deletion protection: {synthetic}; the stack must be removable with one command")
         accept(stack.database, "AwsSolutions-RDS11", "the default PostgreSQL port inside a private subnet reachable from the HAPI task's security group alone; a non-default port adds nothing a security group does not")
-        accept(stack.database, "AwsSolutions-SMG4", f"no rotation on the generated database secret: {synthetic}; the only reader is the HAPI task, which takes the secret at start")
         accept(_child(stack, "SeedFn"), "AwsSolutions-IAM5", "the seed function calls the reference API's FHIR and DICOMweb routes on any stage and method (SigV4); the routes themselves are named", applies_to=[regex(rf"^Resource::arn:{PARTITION}:execute-api:[^:]+:[^:]+:<\w+>/\*/\*/(fhir|dicom-web)(/\*)?$")])
     if isinstance(stack, HospitalServersStack):
         door = stack.node.try_find_child("ViewerDoorApi")
